@@ -11,7 +11,10 @@ Source inspected: `/home/user/Downloads/Saved shares/base(1)` (unpacked from `ba
 
 ## Extracted Startup & WebView Behavior
 From `assets/index.android.bundle` (`App`, `fetchSourceAndPost`, `fetchUA`, `handleUnlock`, `handleWebViewMessage`, `backAction`):
-- **Primary URL:** `https://netmirror.app`
+- **Fallback Landing URL:** `https://netmirror.app` (redirects to the public APK download page at `https://netmirror.gg/10/en-np`)
+- **Active App URL (resolved from `/check.php` `token_hash`):** `https://net89.cc/mobile/home?app=1`
+- **Custom User-Agent (`fetchUA`):** `<default Android WebView UA> + " /OS.Gatu v3.0"` (without the `/OS.Gatu v3.0` suffix, `net89.cc/mobile/home?app=1` returns HTTP 404)
+- **Custom Headers:** `X-Requested-With: ""` (suppresses Android WebView's default package-name header)
 - **Startup Check Path:** `/check.php` (stored base64-encoded as `L2NoZWNrLnBocA==`)
 - **Startup Check Domains (base64-encoded in bundle):**
   - `https://mobidetect.art`

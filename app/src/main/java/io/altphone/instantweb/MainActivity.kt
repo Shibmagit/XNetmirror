@@ -8,12 +8,14 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.View
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -30,9 +32,11 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.concurrent.Executors
 
 /**
- * Main entry point that opens the target WebView immediately without startup checks or delays.
+ * Main entry point that opens the NetMirror WebView immediately without startup blocking,
+ * while applying the required User-Agent/headers and supporting `_blank` verification popups.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -42,16 +46,22 @@ class MainActivity : AppCompatActivity() {
     private lateinit var errorContainer: LinearLayout
     private lateinit var errorDetail: TextView
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var popupContainer: LinearLayout
+    private lateinit var popupWebHolder: FrameLayout
+    private lateinit var popupTitle: TextView
     private lateinit var lockOverlay: FrameLayout
     private lateinit var unlockButton: Button
     private lateinit var controlsButton: TextView
 
+    private var popupWebView: WebView? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isTouchLocked = false
     private var isLandscapeLocked = false
+    private var hasRetriedMirrorOnHttpError = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
+    private val backgroundExecutor = Executors.newSingleThreadExecutor()
     private val hideUnlockRunnable = Runnable { unlockButton.visibility = View.GONE }
 
     private val prefs by lazy {
@@ -72,7 +82,10 @@ class MainActivity : AppCompatActivity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
-            webView.loadUrl(getActiveUrl())
+            loadUrlWithHeaders(getActiveUrl())
+            if (!isCustomUrl()) {
+                resolveMirrorInBackground(forceReload = false)
+            }
         }
     }
 
@@ -83,10 +96,16 @@ class MainActivity : AppCompatActivity() {
         errorContainer = findViewById(R.id.error_container)
         errorDetail = findViewById(R.id.error_detail)
         fullscreenContainer = findViewById(R.id.fullscreen_container)
+        popupContainer = findViewById(R.id.popup_container)
+        popupWebHolder = findViewById(R.id.popup_web_holder)
+        popupTitle = findViewById(R.id.popup_title)
         lockOverlay = findViewById(R.id.lock_overlay)
         unlockButton = findViewById(R.id.unlock_button)
         controlsButton = findViewById(R.id.controls_button)
 
+        findViewById<Button>(R.id.close_popup_button).setOnClickListener {
+            closePopupWindow()
+        }
         findViewById<Button>(R.id.retry_button).setOnClickListener {
             hideError()
             webView.reload()
@@ -129,6 +148,22 @@ class MainActivity : AppCompatActivity() {
                 CookieManager.getInstance().flush()
             }
 
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                val status = errorResponse?.statusCode ?: return
+                if (request?.isForMainFrame == true &&
+                    (status == 404 || status >= 500) &&
+                    !isCustomUrl() &&
+                    !hasRetriedMirrorOnHttpError
+                ) {
+                    hasRetriedMirrorOnHttpError = true
+                    resolveMirrorInBackground(forceReload = true)
+                }
+            }
+
             override fun onReceivedError(
                 view: WebView?,
                 request: WebResourceRequest?,
@@ -148,6 +183,18 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     progressBar.visibility = View.GONE
                 }
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                openPopupWindow(transport)
+                resultMsg.sendToTarget()
+                return true
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -181,6 +228,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun openPopupWindow(transport: WebView.WebViewTransport) {
+        closePopupWindow()
+
+        val child = WebView(this)
+        WebViewConfigurator.configure(child)
+        child.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (AppConfig.shouldOpenExternally(url)) {
+                    openExternalUrl(url)
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                CookieManager.getInstance().flush()
+                popupTitle.text = view?.title?.takeIf { it.isNotBlank() }
+                    ?: Uri.parse(url.orEmpty()).host
+                    ?: getString(R.string.popup_window_title)
+            }
+        }
+        child.webChromeClient = object : WebChromeClient() {
+            override fun onCloseWindow(window: WebView?) {
+                closePopupWindow()
+            }
+
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    popupTitle.text = title
+                }
+            }
+        }
+        child.setDownloadListener { url, _, _, _, _ ->
+            openExternalUrl(url)
+        }
+
+        popupWebView = child
+        popupTitle.text = getString(R.string.popup_window_title)
+        popupWebHolder.addView(
+            child,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        popupContainer.visibility = View.VISIBLE
+        transport.webView = child
+    }
+
+    private fun closePopupWindow() {
+        val child = popupWebView ?: run {
+            popupContainer.visibility = View.GONE
+            return
+        }
+        popupWebView = null
+        popupWebHolder.removeView(child)
+        child.destroy()
+        popupContainer.visibility = View.GONE
+        CookieManager.getInstance().flush()
+    }
+
     private fun setupControls() {
         controlsButton.setOnClickListener { showControlsDialog() }
 
@@ -207,6 +319,15 @@ class MainActivity : AppCompatActivity() {
                     exitFullscreenVideo()
                     return
                 }
+                val popup = popupWebView
+                if (popup != null) {
+                    if (popup.canGoBack()) {
+                        popup.goBack()
+                    } else {
+                        closePopupWindow()
+                    }
+                    return
+                }
                 webView.evaluateJavascript(AppConfig.PRESS_FROM_APP_SCRIPT, null)
                 if (webView.canGoBack()) {
                     webView.goBack()
@@ -222,6 +343,7 @@ class MainActivity : AppCompatActivity() {
         val options = arrayOf(
             getString(R.string.menu_reload),
             getString(R.string.menu_home),
+            getString(R.string.menu_refresh_mirror),
             getString(R.string.menu_lock),
             getString(R.string.menu_rotate),
             getString(R.string.menu_set_url),
@@ -236,12 +358,16 @@ class MainActivity : AppCompatActivity() {
                     }
                     1 -> {
                         hideError()
-                        webView.loadUrl(getActiveUrl())
+                        loadUrlWithHeaders(getActiveUrl())
                     }
-                    2 -> setTouchLocked(true)
-                    3 -> toggleOrientation()
-                    4 -> showUrlDialog()
-                    5 -> openExternalUrl(webView.url ?: getActiveUrl())
+                    2 -> {
+                        Toast.makeText(this, R.string.refreshing_mirror, Toast.LENGTH_SHORT).show()
+                        resolveMirrorInBackground(forceReload = true)
+                    }
+                    3 -> setTouchLocked(true)
+                    4 -> toggleOrientation()
+                    5 -> showUrlDialog()
+                    6 -> openExternalUrl(webView.url ?: getActiveUrl())
                 }
             }
             .show()
@@ -259,20 +385,50 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton(R.string.dialog_save) { _, _ ->
                 val normalized = AppConfig.normalizeUrl(input.text.toString())
                 if (normalized != null) {
-                    prefs.edit().putString(AppConfig.KEY_ACTIVE_URL, normalized).apply()
+                    prefs.edit()
+                        .putString(AppConfig.KEY_ACTIVE_URL, normalized)
+                        .putBoolean(AppConfig.KEY_IS_CUSTOM_URL, true)
+                        .apply()
                     hideError()
-                    webView.loadUrl(normalized)
+                    loadUrlWithHeaders(normalized)
                 } else {
                     Toast.makeText(this, R.string.invalid_url, Toast.LENGTH_SHORT).show()
                 }
             }
             .setNeutralButton(R.string.dialog_reset) { _, _ ->
-                prefs.edit().remove(AppConfig.KEY_ACTIVE_URL).apply()
+                prefs.edit()
+                    .remove(AppConfig.KEY_ACTIVE_URL)
+                    .putBoolean(AppConfig.KEY_IS_CUSTOM_URL, false)
+                    .apply()
                 hideError()
-                webView.loadUrl(AppConfig.DEFAULT_URL)
+                loadUrlWithHeaders(AppConfig.DEFAULT_URL)
+                resolveMirrorInBackground(forceReload = false)
             }
             .setNegativeButton(R.string.dialog_cancel, null)
             .show()
+    }
+
+    private fun resolveMirrorInBackground(forceReload: Boolean) {
+        backgroundExecutor.execute {
+            val resolved = MirrorResolver.resolveActiveUrl() ?: return@execute
+            if (isFinishing || isDestroyed) return@execute
+            uiHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                val current = getActiveUrl()
+                if (resolved != current || forceReload) {
+                    prefs.edit()
+                        .putString(AppConfig.KEY_ACTIVE_URL, resolved)
+                        .putBoolean(AppConfig.KEY_IS_CUSTOM_URL, false)
+                        .apply()
+                    hideError()
+                    loadUrlWithHeaders(resolved)
+                }
+            }
+        }
+    }
+
+    private fun loadUrlWithHeaders(url: String) {
+        webView.loadUrl(url, AppConfig.DEFAULT_HEADERS)
     }
 
     private fun setTouchLocked(locked: Boolean) {
@@ -332,6 +488,10 @@ class MainActivity : AppCompatActivity() {
         errorContainer.visibility = View.GONE
     }
 
+    private fun isCustomUrl(): Boolean {
+        return prefs.getBoolean(AppConfig.KEY_IS_CUSTOM_URL, false)
+    }
+
     private fun getActiveUrl(): String {
         val stored = prefs.getString(AppConfig.KEY_ACTIVE_URL, null)
         return stored?.let { AppConfig.normalizeUrl(it) } ?: AppConfig.DEFAULT_URL
@@ -353,15 +513,19 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         super.onPause()
         webView.onPause()
+        popupWebView?.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        popupWebView?.onResume()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
+        backgroundExecutor.shutdownNow()
+        closePopupWindow()
         rootContainer.removeView(webView)
         webView.destroy()
         super.onDestroy()

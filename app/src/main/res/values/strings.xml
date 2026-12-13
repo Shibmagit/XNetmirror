@@ -7,8 +7,12 @@
     <string name="controls">Controls</string>
     <string name="unlock">Unlock</string>
     <string name="touch_locked">Controls locked</string>
+    <string name="close_popup">← Back to App</string>
+    <string name="popup_window_title">Verification Window</string>
     <string name="menu_reload">Reload page</string>
     <string name="menu_home">Go to home URL</string>
+    <string name="menu_refresh_mirror">Refresh active mirror</string>
+    <string name="refreshing_mirror">Refreshing active mirror…</string>
     <string name="menu_lock">Lock screen touch</string>
     <string name="menu_rotate">Toggle landscape / portrait</string>
     <string name="menu_set_url">Set custom URL / mirror</string>

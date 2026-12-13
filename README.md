@@ -3,7 +3,8 @@
 A lightweight, MIT-licensed Android `WebView` client built from the extracted URLs and runtime behavior of `base(1)` (`app.netmirror.netmirrornew`), designed to **open immediately** without React Native overhead or `/check.php` startup polling delays.
 
 ## What Changed vs `base(1)`
-- **Instant launch:** Loads `https://netmirror.app` directly in `MainActivity.onCreate()` without polling `mobidetect.*` `/check.php` endpoints or showing a 30-second startup gate.
+- **Instant launch:** Loads the active app endpoint (`https://net89.cc/mobile/home?app=1`) directly in `MainActivity.onCreate()` without blocking on `/check.php` startup polling, while syncing `token_hash` silently in the background.
+- **App compatibility:** Appends the extracted ` /OS.Gatu v3.0` User-Agent suffix, clears Android's `X-Requested-With` package header, and handles `_blank` verification popups in-app while preserving the parent session.
 - **Native Kotlin `WebView`:** Replaces the ~50 MB React Native + Hermes bundle with a minimal native Android app.
 - **Preserved controls:** Includes fullscreen HTML5 video support, `pressfromAPP()` back-button hook + WebView back navigation, screen touch lock/unlock overlay, landscape/portrait toggle, external download/intent handling, offline retry screen, and an in-app custom URL switcher.
 
