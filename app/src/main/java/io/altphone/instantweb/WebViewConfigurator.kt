@@ -26,7 +26,7 @@ object WebViewConfigurator {
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.allowFileAccess = true
         settings.allowContentAccess = true
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         settings.cacheMode = WebSettings.LOAD_DEFAULT
 
         val defaultUa = WebSettings.getDefaultUserAgent(webView.context)

@@ -20,6 +20,7 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -290,28 +291,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (view == null) return
-                if (customView != null) {
-                    callback?.onCustomViewHidden()
-                    return
-                }
-                customView = view
-                customViewCallback = callback
-                fullscreenContainer.addView(
-                    view,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.MATCH_PARENT
-                    )
-                )
-                fullscreenContainer.visibility = View.VISIBLE
-                webView.visibility = View.GONE
-                controlsButton.visibility = View.GONE
-                syncOrientationAndSystemBars()
+                enterFullscreenCustomView(view, callback)
             }
 
             override fun onHideCustomView() {
                 exitFullscreenVideo()
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                grantProtectedMediaIfRequested(request) { super.onPermissionRequest(it) }
             }
         }
 
@@ -357,6 +345,7 @@ class MainActivity : AppCompatActivity() {
 
         val child = WebView(this)
         WebViewConfigurator.configure(child)
+        child.addJavascriptInterface(PlayerBridge(), "AndroidPlayerBridge")
         child.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
@@ -370,8 +359,17 @@ class MainActivity : AppCompatActivity() {
                 return false
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                StreamTracker.captureIfStream(request, configuredUserAgent)
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 CookieManager.getInstance().flush()
+                child.evaluateJavascript(AppConfig.PLAYER_OBSERVER_SCRIPT, null)
                 popupTitle.text = view?.title?.takeIf { it.isNotBlank() }
                     ?: Uri.parse(url.orEmpty()).host
                     ?: getString(R.string.popup_window_title)
@@ -386,6 +384,18 @@ class MainActivity : AppCompatActivity() {
                 if (!title.isNullOrBlank()) {
                     popupTitle.text = title
                 }
+            }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                enterFullscreenCustomView(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                exitFullscreenVideo()
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                grantProtectedMediaIfRequested(request) { super.onPermissionRequest(it) }
             }
         }
         child.setDownloadListener { url, _, _, _, _ ->
@@ -732,6 +742,45 @@ class MainActivity : AppCompatActivity() {
         val currentlyLandscape = manualLandscapeOverride ?: isImmersiveStreamingActive()
         manualLandscapeOverride = !currentlyLandscape
         syncOrientationAndSystemBars()
+    }
+
+    private fun enterFullscreenCustomView(
+        view: View?,
+        callback: WebChromeClient.CustomViewCallback?
+    ) {
+        if (view == null) return
+        if (customView != null) {
+            callback?.onCustomViewHidden()
+            return
+        }
+        customView = view
+        customViewCallback = callback
+        fullscreenContainer.addView(
+            view,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        fullscreenContainer.visibility = View.VISIBLE
+        webView.visibility = View.INVISIBLE
+        controlsButton.visibility = View.GONE
+        syncOrientationAndSystemBars()
+    }
+
+    private fun grantProtectedMediaIfRequested(
+        request: PermissionRequest?,
+        fallback: (PermissionRequest) -> Unit
+    ) {
+        if (request == null) return
+        val protectedMedia = request.resources.filter {
+            it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID
+        }
+        if (protectedMedia.isNotEmpty()) {
+            request.grant(protectedMedia.toTypedArray())
+        } else {
+            fallback(request)
+        }
     }
 
     private fun exitFullscreenVideo() {

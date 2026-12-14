@@ -1,16 +1,16 @@
 package io.altphone.instantweb
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
+import android.content.Intent
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.view.KeyEvent
 
 /**
- * Integrates WebView video playback with Android [AudioManager] (auto-pausing on phone calls
- * or competing audio) and [MediaSession] (Bluetooth headset play/pause/skip controls).
+ * Integrates WebView video playback with Android [MediaSession] for Bluetooth headset
+ * play/pause/skip controls without requesting competing AudioFocus (Chromium WebView
+ * manages AudioFocus natively for phone calls and competing audio).
  */
 class MediaSessionController(
     context: Context,
@@ -21,32 +21,7 @@ class MediaSessionController(
     private val onSeekForwardRequested: () -> Unit
 ) {
 
-    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mediaSession = MediaSession(context, "InstantMirrorSession")
-    private var focusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus = false
-    private var pausedByTransientLoss = false
-
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                hasAudioFocus = false
-                pausedByTransientLoss = false
-                onPauseRequested()
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                pausedByTransientLoss = true
-                onPauseRequested()
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (pausedByTransientLoss) {
-                    pausedByTransientLoss = false
-                    onPlayRequested()
-                }
-            }
-        }
-    }
 
     init {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
@@ -61,20 +36,20 @@ class MediaSessionController(
             override fun onPause() = onPauseRequested()
             override fun onSkipToPrevious() = onSeekBackRequested()
             override fun onSkipToNext() = onSeekForwardRequested()
-            override fun onMediaButtonEvent(mediaButtonIntent: android.content.Intent): Boolean {
+            override fun onMediaButtonEvent(mediaButtonIntent: Intent): Boolean {
                 val handled = super.onMediaButtonEvent(mediaButtonIntent)
-                if (!handled && mediaButtonIntent.action == android.content.Intent.ACTION_MEDIA_BUTTON) {
+                if (!handled && mediaButtonIntent.action == Intent.ACTION_MEDIA_BUTTON) {
                     val event = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         mediaButtonIntent.getParcelableExtra(
-                            android.content.Intent.EXTRA_KEY_EVENT,
-                            android.view.KeyEvent::class.java
+                            Intent.EXTRA_KEY_EVENT,
+                            KeyEvent::class.java
                         )
                     } else {
                         @Suppress("DEPRECATION")
-                        mediaButtonIntent.getParcelableExtra(android.content.Intent.EXTRA_KEY_EVENT)
+                        mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
                     }
-                    if (event?.action == android.view.KeyEvent.ACTION_DOWN &&
-                        event.keyCode == android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
+                    if (event?.action == KeyEvent.ACTION_DOWN &&
+                        event.keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE
                     ) {
                         onToggleRequested()
                         return true
@@ -88,10 +63,7 @@ class MediaSessionController(
 
     fun onPlaybackChanged(isPlaying: Boolean) {
         if (isPlaying) {
-            requestFocus()
             mediaSession.isActive = true
-        } else {
-            abandonFocus()
         }
         updatePlaybackState(isPlaying)
     }
@@ -110,44 +82,7 @@ class MediaSessionController(
         mediaSession.setPlaybackState(playbackState)
     }
 
-    private fun requestFocus() {
-        if (hasAudioFocus) return
-        val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                .setOnAudioFocusChangeListener(audioFocusListener)
-                .build()
-            focusRequest = req
-            audioManager.requestAudioFocus(req)
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(
-                audioFocusListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN
-            )
-        }
-        hasAudioFocus = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-    }
-
-    private fun abandonFocus() {
-        if (!hasAudioFocus) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.abandonAudioFocus(audioFocusListener)
-        }
-        hasAudioFocus = false
-    }
-
     fun release() {
-        abandonFocus()
         mediaSession.isActive = false
         mediaSession.release()
     }
