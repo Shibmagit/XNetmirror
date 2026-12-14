@@ -5,6 +5,8 @@ A lightweight, MIT-licensed Android `WebView` client built from the extracted UR
 ## What Changed vs `base(1)`
 - **Instant launch:** Loads the active app endpoint (`https://net89.cc/mobile/home?app=1`) directly in `MainActivity.onCreate()` without blocking on `/check.php` startup polling, while syncing `token_hash` silently in the background.
 - **App compatibility:** Appends the extracted ` /OS.Gatu v3.0` User-Agent suffix, clears Android's `X-Requested-With` package header, and handles `_blank` verification popups in-app while preserving the parent session.
+- **Portrait menu & auto-landscape streaming:** Keeps the browse/menu screens locked to portrait and switches automatically to sensor landscape (and immersive fullscreen) during video playback, returning to portrait when playback ends.
+- **Native Android extras:** Floating Picture-in-Picture (PiP), stream capture for 1-tap handoff to VLC / MX Player / TV casting apps, native Bookmarks / Continue Watching + Home Screen shortcuts, `AudioFocus` auto-pause on phone calls, Bluetooth `MediaSession` controls, external link confirmation prompt, and a draggable `⋮` controls button positioned clear of the header.
 - **Native Kotlin `WebView`:** Replaces the ~50 MB React Native + Hermes bundle with a minimal native Android app.
 - **Preserved controls:** Includes fullscreen HTML5 video support, `pressfromAPP()` back-button hook + WebView back navigation, screen touch lock/unlock overlay, landscape/portrait toggle, external download/intent handling, offline retry screen, and an in-app custom URL switcher.
 

@@ -53,6 +53,30 @@ class AppConfigTest {
     }
 
     @Test
+    fun isMediaStreamUrlDetectsPlaylistsAndSkipsSegments() {
+        assertTrue(AppConfig.isMediaStreamUrl("https://cdn.example.com/hls/master.m3u8?token=abc"))
+        assertTrue(AppConfig.isMediaStreamUrl("https://cdn.example.com/video/movie.mp4"))
+        assertTrue(AppConfig.isMediaStreamUrl("https://cdn.example.com/stream.mpd"))
+        assertTrue(AppConfig.isMediaStreamUrl("https://cdn.example.com/play?mime=video/mp4"))
+        assertFalse(AppConfig.isMediaStreamUrl("https://cdn.example.com/hls/seg-001.ts"))
+        assertFalse(AppConfig.isMediaStreamUrl("https://cdn.example.com/dash/init.m4s"))
+        assertFalse(AppConfig.isMediaStreamUrl("https://cdn.example.com/subs/en.vtt"))
+        assertFalse(AppConfig.isMediaStreamUrl("https://net89.cc/mobile/home?app=1"))
+    }
+
+    @Test
+    fun bookmarkSerializationRoundTripsSpecialCharacters() {
+        val entries = listOf(
+            BookmarkStore.BookmarkEntry("Show: Pilot (HD)\tS1", "https://net89.cc/watch?id=1&a=2", 12345L),
+            BookmarkStore.BookmarkEntry("Movie 2", "https://net89.cc/watch?id=9", 67890L)
+        )
+        val encoded = BookmarkStore.serializeBookmarks(entries)
+        val decoded = BookmarkStore.parseBookmarks(encoded)
+        assertEquals(entries, decoded)
+        assertTrue(BookmarkStore.parseBookmarks("").isEmpty())
+    }
+
+    @Test
     fun extractedCheckDomainsAreRecordedWithoutEmptyEntries() {
         assertTrue(AppConfig.EXTRACTED_CHECK_DOMAINS.isNotEmpty())
         assertTrue(AppConfig.EXTRACTED_CHECK_DOMAINS.all { it.startsWith("https://") })

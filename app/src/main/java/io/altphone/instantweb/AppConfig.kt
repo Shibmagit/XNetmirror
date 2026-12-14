@@ -5,10 +5,6 @@ import java.net.URI
 
 /**
  * Configuration and extracted endpoint metadata from the reference APK (base(1)).
- *
- * The app opens [DEFAULT_URL] immediately on launch without blocking on startup checks,
- * while matching the reference app's User-Agent suffix and headers so the server serves
- * the mobile streaming experience instead of the APK download landing page.
  */
 object AppConfig {
     const val DEFAULT_URL = "https://net89.cc/mobile/home?app=1"
@@ -16,6 +12,9 @@ object AppConfig {
     const val PREFS_NAME = "instant_web_prefs"
     const val KEY_ACTIVE_URL = "active_url"
     const val KEY_IS_CUSTOM_URL = "is_custom_url"
+    const val KEY_CONTROLS_X = "controls_x"
+    const val KEY_CONTROLS_Y = "controls_y"
+    const val EXTRA_START_URL = "io.altphone.instantweb.EXTRA_START_URL"
     const val CHECK_ENDPOINT_PATH = "/check.php"
 
     /**
@@ -36,8 +35,64 @@ object AppConfig {
         "if (typeof pressfromAPP === 'function') { pressfromAPP(); } true;"
 
     /**
+     * Observes HTML5 `<video>` playback and fullscreen state in the page so the activity
+     * can switch between Portrait (menu) and Landscape (streaming) automatically.
+     */
+    const val PLAYER_OBSERVER_SCRIPT = """
+        (function() {
+          if (!window.__altphoneControl) {
+            window.__altphoneControl = function(action) {
+              var videos = Array.prototype.slice.call(document.querySelectorAll('video'));
+              if (!videos.length) return false;
+              var v = videos.find(function(x) { return !x.paused && !x.ended; })
+                || videos.find(function(x) { return x.currentSrc || x.src; })
+                || videos[0];
+              if (!v) return false;
+              if (action === 'play') { v.play(); }
+              else if (action === 'pause') { v.pause(); }
+              else if (action === 'toggle') { if (v.paused) v.play(); else v.pause(); }
+              else if (action === 'seekBack') { v.currentTime = Math.max(0, (v.currentTime || 0) - 10); }
+              else if (action === 'seekForward') { v.currentTime = (v.currentTime || 0) + 10; }
+              return true;
+            };
+          }
+          if (window.__altphoneObserverInstalled) return;
+          window.__altphoneObserverInstalled = true;
+          function report() {
+            if (!window.AndroidPlayerBridge) return;
+            var videos = document.querySelectorAll('video');
+            var playing = false;
+            for (var i = 0; i < videos.length; i++) {
+              var v = videos[i];
+              if (!v.paused && !v.ended && v.readyState >= 2) {
+                playing = true;
+                break;
+              }
+            }
+            var fs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+            window.AndroidPlayerBridge.onVideoStateChanged(playing, fs);
+          }
+          ['play', 'playing', 'pause', 'ended', 'emptied'].forEach(function(evt) {
+            document.addEventListener(evt, report, true);
+          });
+          document.addEventListener('fullscreenchange', report, true);
+          document.addEventListener('webkitfullscreenchange', report, true);
+          var mo = new MutationObserver(function() {
+            if (!document.querySelector('video')) report();
+          });
+          if (document.body) {
+            mo.observe(document.body, { childList: true, subtree: true });
+          }
+          report();
+        })();
+    """
+
+    fun buildMediaControlScript(action: String): String {
+        return "if (typeof window.__altphoneControl === 'function') { window.__altphoneControl('$action'); }"
+    }
+
+    /**
      * Reference domains decoded from the base64 strings inside base(1)'s Hermes bundle.
-     * Checked asynchronously in the background (or on error) to keep [DEFAULT_URL] current.
      */
     val EXTRACTED_CHECK_DOMAINS: List<String> = listOf(
         "https://mobiledetect.app",
@@ -65,10 +120,6 @@ object AppConfig {
         "https://mobidetects.store"
     )
 
-    /**
-     * Normalizes user-entered URLs. Prepends `https://` when no scheme is provided,
-     * and returns null if the input is blank or uses an unsupported scheme.
-     */
     fun normalizeUrl(raw: String): String? {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return null
@@ -87,18 +138,12 @@ object AppConfig {
         }
     }
 
-    /**
-     * Extracts and base64-decodes the `token_hash` field from a `/check.php` JSON payload.
-     */
     fun extractTokenHashUrl(jsonBody: String): String? {
         val match = Regex("\"token_hash\"\\s*:\\s*\"([^\"]+)\"").find(jsonBody) ?: return null
         val decoded = decodeBase64Utf8(match.groupValues[1]) ?: return null
         return normalizeUrl(decoded)
     }
 
-    /**
-     * Pure-Kotlin Base64 decoder (works across API 24+ and JVM unit tests).
-     */
     fun decodeBase64Utf8(encoded: String): String? {
         val clean = encoded.trim().replace("\n", "").replace("\r", "")
         if (clean.isEmpty() || clean.length % 4 != 0) return null
@@ -126,10 +171,6 @@ object AppConfig {
         return out.toString(Charsets.UTF_8.name())
     }
 
-    /**
-     * Returns true for non-HTTP(S) schemes (e.g. `intent:`, `tg:`, `mailto:`) that should
-     * be handed off to Android rather than loaded inside the WebView.
-     */
     fun shouldOpenExternally(url: String): Boolean {
         val lower = url.trim().lowercase()
         return !(lower.startsWith("http://") ||
@@ -137,5 +178,25 @@ object AppConfig {
             lower.startsWith("about:") ||
             lower.startsWith("blob:") ||
             lower.startsWith("data:"))
+    }
+
+    /**
+     * Identifies playable master/video stream URLs while ignoring individual HLS/DASH segments.
+     */
+    fun isMediaStreamUrl(url: String): Boolean {
+        val lower = url.trim().lowercase()
+        if (!(lower.startsWith("http://") || lower.startsWith("https://"))) return false
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+        if (pathOnly.endsWith(".ts") || pathOnly.endsWith(".m4s") || pathOnly.endsWith(".vtt")) {
+            return false
+        }
+        return pathOnly.endsWith(".m3u8") ||
+            pathOnly.endsWith(".mpd") ||
+            pathOnly.endsWith(".mp4") ||
+            pathOnly.endsWith(".mkv") ||
+            pathOnly.endsWith(".webm") ||
+            lower.contains(".m3u8?") ||
+            lower.contains(".mp4?") ||
+            lower.contains("mime=video")
     }
 }

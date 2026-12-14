@@ -9,6 +9,10 @@
     <string name="touch_locked">Controls locked</string>
     <string name="close_popup">← Back to App</string>
     <string name="popup_window_title">Verification Window</string>
+
+    <string name="menu_pip">Picture-in-Picture</string>
+    <string name="menu_external_player">Play in external player / Cast</string>
+    <string name="menu_bookmarks">Bookmarks &amp; Continue Watching</string>
     <string name="menu_reload">Reload page</string>
     <string name="menu_home">Go to home URL</string>
     <string name="menu_refresh_mirror">Refresh active mirror</string>
@@ -17,9 +21,29 @@
     <string name="menu_rotate">Toggle landscape / portrait</string>
     <string name="menu_set_url">Set custom URL / mirror</string>
     <string name="menu_open_browser">Open in external browser</string>
+
     <string name="dialog_url_title">Target URL</string>
     <string name="dialog_save">Save &amp; Load</string>
     <string name="dialog_reset">Reset Default</string>
     <string name="dialog_cancel">Cancel</string>
     <string name="invalid_url">Enter a valid http:// or https:// URL</string>
+
+    <string name="pip_not_supported">Picture-in-Picture requires Android 8.0 or newer</string>
+    <string name="pip_start_video_first">Start playing a video first to use Picture-in-Picture</string>
+    <string name="no_stream_detected">No active video stream detected yet — start playback first</string>
+    <string name="no_external_player">No external video player app found</string>
+
+    <string name="external_prompt_title">Open external app?</string>
+    <string name="external_prompt_open">Open</string>
+
+    <string name="bookmarks_title">Bookmarks &amp; Continue Watching</string>
+    <string name="bookmark_save_current">+ Bookmark current page</string>
+    <string name="bookmark_pin_shortcut">Pin current page to Home Screen</string>
+    <string name="bookmark_continue_prefix">Continue: </string>
+    <string name="bookmark_saved">Bookmark saved</string>
+    <string name="bookmark_removed">Bookmark removed</string>
+    <string name="bookmark_remove_hint">Tap a bookmark to open, or choose Remove below</string>
+    <string name="bookmark_remove">Remove bookmark</string>
+    <string name="shortcut_pinned">Shortcut request sent to Home Screen</string>
+    <string name="shortcut_not_supported">Home Screen shortcuts are not supported by this launcher</string>
 </resources>

@@ -1,17 +1,25 @@
 package io.altphone.instantweb
 
+import android.annotation.SuppressLint
+import android.app.PictureInPictureParams
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.util.Rational
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -33,10 +41,12 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.concurrent.Executors
+import kotlin.math.abs
 
 /**
- * Main entry point that opens the NetMirror WebView immediately without startup blocking,
- * while applying the required User-Agent/headers and supporting `_blank` verification popups.
+ * Main entry point: opens the NetMirror WebView immediately in Portrait for browsing,
+ * switches automatically to Landscape during video playback, and provides native PiP,
+ * external player handoff, bookmarks/shortcuts, and call/Bluetooth media controls.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -53,33 +63,61 @@ class MainActivity : AppCompatActivity() {
     private lateinit var unlockButton: Button
     private lateinit var controlsButton: TextView
 
+    private lateinit var mediaController: MediaSessionController
+
     private var popupWebView: WebView? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+
     private var isTouchLocked = false
-    private var isLandscapeLocked = false
+    private var isVideoPlaying = false
+    private var isJsFullscreen = false
+    private var manualLandscapeOverride: Boolean? = null
     private var hasRetriedMirrorOnHttpError = false
+    @Volatile
+    private var configuredUserAgent: String = AppConfig.USER_AGENT_SUFFIX.trim()
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val backgroundExecutor = Executors.newSingleThreadExecutor()
     private val hideUnlockRunnable = Runnable { unlockButton.visibility = View.GONE }
+    private val restorePortraitRunnable = Runnable {
+        if (!isVideoPlaying && !isJsFullscreen && customView == null) {
+            manualLandscapeOverride = null
+            syncOrientationAndSystemBars()
+        }
+    }
 
     private val prefs by lazy {
         getSharedPreferences(AppConfig.PREFS_NAME, Context.MODE_PRIVATE)
     }
 
+    private inner class PlayerBridge {
+        @JavascriptInterface
+        fun onVideoStateChanged(playing: Boolean, fullscreen: Boolean) {
+            uiHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                handleVideoStateUpdate(playing, fullscreen)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
         bindViews()
         applySystemBarInsets()
+        setupMediaController()
         setupWebView()
         setupControls()
         setupBackNavigation()
 
-        if (savedInstanceState != null) {
+        val shortcutUrl = extractLaunchUrl(intent)
+        if (shortcutUrl != null) {
+            loadUrlWithHeaders(shortcutUrl)
+        } else if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
             loadUrlWithHeaders(getActiveUrl())
@@ -87,6 +125,21 @@ class MainActivity : AppCompatActivity() {
                 resolveMirrorInBackground(forceReload = false)
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractLaunchUrl(intent)?.let { url ->
+            closePopupWindow()
+            hideError()
+            loadUrlWithHeaders(url)
+        }
+    }
+
+    private fun extractLaunchUrl(intent: Intent?): String? {
+        val raw = intent?.getStringExtra(AppConfig.EXTRA_START_URL) ?: return null
+        return AppConfig.normalizeUrl(raw)
     }
 
     private fun bindViews() {
@@ -118,17 +171,38 @@ class MainActivity : AppCompatActivity() {
     private fun applySystemBarInsets() {
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            if (customView == null) {
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            } else {
+            if (isImmersiveStreamingActive()) {
                 view.setPadding(0, 0, 0, 0)
+            } else {
+                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
             }
             insets
         }
     }
 
+    private fun setupMediaController() {
+        mediaController = MediaSessionController(
+            context = this,
+            onPlayRequested = { sendPlayerCommand("play") },
+            onPauseRequested = { sendPlayerCommand("pause") },
+            onToggleRequested = { sendPlayerCommand("toggle") },
+            onSeekBackRequested = { sendPlayerCommand("seekBack") },
+            onSeekForwardRequested = { sendPlayerCommand("seekForward") }
+        )
+    }
+
+    private fun sendPlayerCommand(action: String) {
+        uiHandler.post {
+            if (!isFinishing && !isDestroyed) {
+                webView.evaluateJavascript(AppConfig.buildMediaControlScript(action), null)
+            }
+        }
+    }
+
     private fun setupWebView() {
         WebViewConfigurator.configure(webView)
+        configuredUserAgent = webView.settings.userAgentString
+        webView.addJavascriptInterface(PlayerBridge(), "AndroidPlayerBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -137,15 +211,33 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
                 if (AppConfig.shouldOpenExternally(url)) {
-                    openExternalUrl(url)
+                    confirmAndOpenExternalUrl(url)
                     return true
                 }
                 return false
             }
 
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                StreamTracker.captureIfStream(request, configuredUserAgent)
+                return super.shouldInterceptRequest(view, request)
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                StreamTracker.clear()
+                handleVideoStateUpdate(playing = false, fullscreen = false)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 progressBar.visibility = View.GONE
                 CookieManager.getInstance().flush()
+                webView.evaluateJavascript(AppConfig.PLAYER_OBSERVER_SCRIPT, null)
+                if (!url.isNullOrBlank()) {
+                    BookmarkStore.saveLastVisited(prefs, view?.title.orEmpty(), url)
+                }
             }
 
             override fun onReceivedHttpError(
@@ -215,7 +307,7 @@ class MainActivity : AppCompatActivity() {
                 fullscreenContainer.visibility = View.VISIBLE
                 webView.visibility = View.GONE
                 controlsButton.visibility = View.GONE
-                setImmersiveMode(true)
+                syncOrientationAndSystemBars()
             }
 
             override fun onHideCustomView() {
@@ -224,8 +316,40 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.setDownloadListener { url, _, _, _, _ ->
-            openExternalUrl(url)
+            confirmAndOpenExternalUrl(url)
         }
+    }
+
+    private fun handleVideoStateUpdate(playing: Boolean, fullscreen: Boolean) {
+        isVideoPlaying = playing
+        isJsFullscreen = fullscreen
+        mediaController.onPlaybackChanged(playing)
+
+        if (playing || fullscreen || customView != null) {
+            uiHandler.removeCallbacks(restorePortraitRunnable)
+            syncOrientationAndSystemBars()
+        } else {
+            // Debounce returning to portrait so brief pauses/buffering don't flip the screen.
+            uiHandler.removeCallbacks(restorePortraitRunnable)
+            uiHandler.postDelayed(restorePortraitRunnable, 450L)
+        }
+    }
+
+    private fun isImmersiveStreamingActive(): Boolean {
+        return customView != null || isJsFullscreen || isVideoPlaying
+    }
+
+    private fun syncOrientationAndSystemBars() {
+        val wantLandscape = manualLandscapeOverride ?: isImmersiveStreamingActive()
+        val targetOrientation = if (wantLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (requestedOrientation != targetOrientation) {
+            requestedOrientation = targetOrientation
+        }
+        setImmersiveMode(isImmersiveStreamingActive())
     }
 
     private fun openPopupWindow(transport: WebView.WebViewTransport) {
@@ -240,7 +364,7 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 val url = request?.url?.toString() ?: return false
                 if (AppConfig.shouldOpenExternally(url)) {
-                    openExternalUrl(url)
+                    confirmAndOpenExternalUrl(url)
                     return true
                 }
                 return false
@@ -265,7 +389,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         child.setDownloadListener { url, _, _, _, _ ->
-            openExternalUrl(url)
+            confirmAndOpenExternalUrl(url)
         }
 
         popupWebView = child
@@ -294,7 +418,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
-        controlsButton.setOnClickListener { showControlsDialog() }
+        setupDraggableControlsButton()
 
         lockOverlay.setOnClickListener {
             unlockButton.visibility = View.VISIBLE
@@ -304,6 +428,64 @@ class MainActivity : AppCompatActivity() {
 
         unlockButton.setOnClickListener {
             setTouchLocked(false)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupDraggableControlsButton() {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        controlsButton.post {
+            val savedX = prefs.getFloat(AppConfig.KEY_CONTROLS_X, -1f)
+            val savedY = prefs.getFloat(AppConfig.KEY_CONTROLS_Y, -1f)
+            if (savedX >= 0f && savedY >= 0f && rootContainer.width > controlsButton.width) {
+                controlsButton.x = savedX.coerceIn(0f, (rootContainer.width - controlsButton.width).toFloat())
+                controlsButton.y = savedY.coerceIn(0f, (rootContainer.height - controlsButton.height).toFloat())
+            }
+        }
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+        var isDragging = false
+
+        controlsButton.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = view.x
+                    startY = view.y
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!isDragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
+                        val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
+                        view.x = (startX + dx).coerceIn(0f, maxX)
+                        view.y = (startY + dy).coerceIn(0f, maxY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (isDragging) {
+                        prefs.edit()
+                            .putFloat(AppConfig.KEY_CONTROLS_X, view.x)
+                            .putFloat(AppConfig.KEY_CONTROLS_Y, view.y)
+                            .apply()
+                    } else {
+                        showControlsDialog()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
     }
 
@@ -341,6 +523,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun showControlsDialog() {
         val options = arrayOf(
+            getString(R.string.menu_pip),
+            getString(R.string.menu_external_player),
+            getString(R.string.menu_bookmarks),
             getString(R.string.menu_reload),
             getString(R.string.menu_home),
             getString(R.string.menu_refresh_mirror),
@@ -352,24 +537,125 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> {
+                    0 -> enterVideoPictureInPicture(showToastIfUnavailable = true)
+                    1 -> openInExternalPlayer()
+                    2 -> showBookmarksDialog()
+                    3 -> {
                         hideError()
                         webView.reload()
                     }
-                    1 -> {
+                    4 -> {
                         hideError()
                         loadUrlWithHeaders(getActiveUrl())
                     }
-                    2 -> {
+                    5 -> {
                         Toast.makeText(this, R.string.refreshing_mirror, Toast.LENGTH_SHORT).show()
                         resolveMirrorInBackground(forceReload = true)
                     }
-                    3 -> setTouchLocked(true)
-                    4 -> toggleOrientation()
-                    5 -> showUrlDialog()
-                    6 -> openExternalUrl(webView.url ?: getActiveUrl())
+                    6 -> setTouchLocked(true)
+                    7 -> toggleOrientation()
+                    8 -> showUrlDialog()
+                    9 -> openExternalUrl(webView.url ?: getActiveUrl())
                 }
             }
+            .show()
+    }
+
+    private fun enterVideoPictureInPicture(showToastIfUnavailable: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            if (showToastIfUnavailable) {
+                Toast.makeText(this, R.string.pip_not_supported, Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        if (!isImmersiveStreamingActive() && showToastIfUnavailable) {
+            Toast.makeText(this, R.string.pip_start_video_first, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val params = PictureInPictureParams.Builder()
+            .setAspectRatio(Rational(16, 9))
+            .build()
+        enterPictureInPictureMode(params)
+    }
+
+    private fun openInExternalPlayer() {
+        val stream = StreamTracker.latestStream
+        if (stream == null) {
+            Toast.makeText(this, R.string.no_stream_detected, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(stream.url), "video/*")
+            putExtra("headers", stream.toPlayerHeadersArray())
+            putExtra("title", webView.title ?: getString(R.string.app_name))
+        }
+        try {
+            startActivity(Intent.createChooser(intent, getString(R.string.menu_external_player)))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, R.string.no_external_player, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showBookmarksDialog() {
+        val currentUrl = webView.url ?: getActiveUrl()
+        val currentTitle = webView.title?.takeIf { it.isNotBlank() } ?: currentUrl
+        val lastWatched = BookmarkStore.getLastVisited(prefs)
+        val saved = BookmarkStore.getBookmarks(prefs)
+
+        val labels = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+
+        labels.add(getString(R.string.bookmark_save_current))
+        actions.add {
+            BookmarkStore.addOrUpdate(prefs, currentTitle, currentUrl)
+            Toast.makeText(this, R.string.bookmark_saved, Toast.LENGTH_SHORT).show()
+        }
+
+        labels.add(getString(R.string.bookmark_pin_shortcut))
+        actions.add {
+            val ok = BookmarkStore.pinHomeShortcut(this, currentTitle, currentUrl)
+            val msg = if (ok) R.string.shortcut_pinned else R.string.shortcut_not_supported
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        if (lastWatched != null && lastWatched.url != currentUrl) {
+            labels.add(getString(R.string.bookmark_continue_prefix) + lastWatched.title)
+            actions.add {
+                hideError()
+                loadUrlWithHeaders(lastWatched.url)
+            }
+        }
+
+        for (entry in saved) {
+            labels.add(entry.title)
+            actions.add {
+                hideError()
+                loadUrlWithHeaders(entry.url)
+            }
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle(R.string.bookmarks_title)
+            .setItems(labels.toTypedArray()) { _, idx ->
+                actions[idx].invoke()
+            }
+        if (saved.isNotEmpty()) {
+            builder.setNeutralButton(R.string.bookmark_remove) { _, _ ->
+                showRemoveBookmarkDialog(saved)
+            }
+        }
+        builder.setNegativeButton(R.string.dialog_cancel, null).show()
+    }
+
+    private fun showRemoveBookmarkDialog(entries: List<BookmarkStore.BookmarkEntry>) {
+        val titles = entries.map { it.title }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.bookmark_remove)
+            .setItems(titles) { _, idx ->
+                BookmarkStore.remove(prefs, entries[idx].url)
+                Toast.makeText(this, R.string.bookmark_removed, Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
             .show()
     }
 
@@ -443,12 +729,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun toggleOrientation() {
-        isLandscapeLocked = !isLandscapeLocked
-        requestedOrientation = if (isLandscapeLocked) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+        val currentlyLandscape = manualLandscapeOverride ?: isImmersiveStreamingActive()
+        manualLandscapeOverride = !currentlyLandscape
+        syncOrientationAndSystemBars()
     }
 
     private fun exitFullscreenVideo() {
@@ -459,10 +742,13 @@ class MainActivity : AppCompatActivity() {
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
         webView.visibility = View.VISIBLE
-        if (!isTouchLocked) {
+        if (!isTouchLocked && !isInPictureInPictureMode) {
             controlsButton.visibility = View.VISIBLE
         }
-        setImmersiveMode(false)
+        if (!isVideoPlaying && !isJsFullscreen) {
+            manualLandscapeOverride = null
+        }
+        syncOrientationAndSystemBars()
     }
 
     private fun setImmersiveMode(enabled: Boolean) {
@@ -497,11 +783,46 @@ class MainActivity : AppCompatActivity() {
         return stored?.let { AppConfig.normalizeUrl(it) } ?: AppConfig.DEFAULT_URL
     }
 
+    private fun confirmAndOpenExternalUrl(url: String) {
+        val displayTarget = if (url.length > 100) url.take(100) + "…" else url
+        AlertDialog.Builder(this)
+            .setTitle(R.string.external_prompt_title)
+            .setMessage(displayTarget)
+            .setPositiveButton(R.string.external_prompt_open) { _, _ ->
+                openExternalUrl(url)
+            }
+            .setNegativeButton(R.string.dialog_cancel, null)
+            .show()
+    }
+
     private fun openExternalUrl(url: String) {
         try {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
         } catch (_: ActivityNotFoundException) {
             Toast.makeText(this, R.string.loading_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isImmersiveStreamingActive()) {
+            enterVideoPictureInPicture(showToastIfUnavailable = false)
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            controlsButton.visibility = View.GONE
+            progressBar.visibility = View.GONE
+        } else {
+            if (!isTouchLocked && customView == null) {
+                controlsButton.visibility = View.VISIBLE
+            }
+            syncOrientationAndSystemBars()
         }
     }
 
@@ -512,8 +833,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        webView.onPause()
-        popupWebView?.onPause()
+        if (!isInPictureInPictureMode) {
+            webView.onPause()
+            popupWebView?.onPause()
+        }
     }
 
     override fun onResume() {
@@ -525,6 +848,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         uiHandler.removeCallbacksAndMessages(null)
         backgroundExecutor.shutdownNow()
+        mediaController.release()
         closePopupWindow()
         rootContainer.removeView(webView)
         webView.destroy()
